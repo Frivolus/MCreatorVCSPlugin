@@ -617,9 +617,30 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 			this.generator = new Generator(this);
 			this.generator.setGradleCache(this.generator.getGradleCache());
 			this.fileManager = original.getFileManager();
+			disableLocalHistory(this); // virtual workspace: no local history, otherwise addModElement() NPEs
 			this.reloadModElements();
 			this.reloadFolderStructure();
 		}};
+	}
+
+	/**
+	 * Virtual (in-memory) workspaces used for merging have no HistoryManager, but since MCreator 2026.2
+	 * Workspace.addModElement()/addLanguage() call historyManager.checkpoint(). We give them an inert
+	 * HistoryManager (no backend -> checkpoint() returns immediately) so they never touch the local history.
+	 */
+	private static void disableLocalHistory(Workspace workspace) {
+		try {
+			java.lang.reflect.Field unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+			unsafeField.setAccessible(true);
+			Object unsafe = unsafeField.get(null);
+			Object inertHistory = unsafe.getClass().getMethod("allocateInstance", Class.class)
+					.invoke(unsafe, net.mcreator.workspace.localhistory.HistoryManager.class);
+			java.lang.reflect.Field historyField = Workspace.class.getDeclaredField("historyManager");
+			historyField.setAccessible(true);
+			historyField.set(workspace, inertHistory);
+		} catch (Exception e) {
+			throw new IllegalStateException("Cannot prepare virtual workspace for merge", e);
+		}
 	}
 
 	private boolean isVCSPathThisFile(Workspace workspace, String vcsPath, File file) throws IOException {
