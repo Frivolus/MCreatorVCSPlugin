@@ -212,6 +212,13 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 				}
 			}
 
+			if (!dryRun) {
+				// apply non-conflicting MODIFICATIONS too (previously only additions/removals were applied,
+				// so changes made to existing elements on one side were silently dropped)
+				applyChangedModElements(baseWorkspace, modElementListDiffLocalToBase.changed(), conflictingModElements);
+				applyChangedModElements(baseWorkspace, modElementListDiffRemoteToBase.changed(), conflictingModElements);
+			}
+
 			// WORKSPACE FOLDERS
 			if (!FolderSyncHandler.mergeFoldersRecursively(localWorkspace.getFoldersRoot(),
 					remoteWorkspace.getFoldersRoot(), baseWorkspace.getFoldersRoot(), dryRun)) {
@@ -252,6 +259,15 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 						baseWorkspace.addVariableElement(addedVariableElement);
 			}
 
+			if (!dryRun) {
+				for (VariableElement changed : variableElementListDiffLocalToBase.changed())
+					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingVariableElements, changed))
+						replaceVariableElement(baseWorkspace, changed);
+				for (VariableElement changed : variableElementListDiffRemoteToBase.changed())
+					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingVariableElements, changed))
+						replaceVariableElement(baseWorkspace, changed);
+			}
+
 			// SOUND ELEMENTS (same concept as for mod elements)
 			DiffResult<SoundElement> soundElementListDiffLocalToBase = ListDiff.getListDiff(
 					baseWorkspace.getSoundElements(), localWorkspace.getSoundElements());
@@ -278,6 +294,15 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 				for (SoundElement addedSoundElement : soundElementListDiffRemoteToBase.added())
 					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingSoundElements, addedSoundElement))
 						baseWorkspace.addSoundElement(addedSoundElement);
+			}
+
+			if (!dryRun) {
+				for (SoundElement changed : soundElementListDiffLocalToBase.changed())
+					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingSoundElements, changed))
+						replaceSoundElement(baseWorkspace, changed);
+				for (SoundElement changed : soundElementListDiffRemoteToBase.changed())
+					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingSoundElements, changed))
+						replaceSoundElement(baseWorkspace, changed);
 			}
 
 			// LANGUAGE MAP
@@ -311,6 +336,17 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 						if (remoteWorkspace.getLanguageMap().get(addedLangMap) != null)
 							baseWorkspace.getLanguageMap()
 									.put(addedLangMap, remoteWorkspace.getLanguageMap().get(addedLangMap));
+			}
+
+			if (!dryRun) {
+				for (String changedLang : langMapDiffLocalToBase.changed())
+					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingLangMaps, changedLang)
+							&& local_language_map.get(changedLang) != null)
+						baseWorkspace.getLanguageMap().put(changedLang, new LinkedHashMap<>(local_language_map.get(changedLang)));
+				for (String changedLang : langMapDiffRemoteToBase.changed())
+					if (MergeHandle.isElementNotInMergeHandleCollection(conflictingLangMaps, changedLang)
+							&& remote_language_map.get(changedLang) != null)
+						baseWorkspace.getLanguageMap().put(changedLang, new LinkedHashMap<>(remote_language_map.get(changedLang)));
 			}
 
 			Set<MergeHandle<String>> conflictingLangMapsTmp = new HashSet<>(conflictingLangMaps);
@@ -543,6 +579,35 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 		return required_user_action;
 	}
 
+	private static void applyChangedModElements(Workspace target, Collection<ModElement> changed,
+			Set<MergeHandle<ModElement>> conflicts) {
+		for (ModElement element : changed) {
+			if (!MergeHandle.isElementNotInMergeHandleCollection(conflicts, element))
+				continue;
+			for (ModElement el : target.getModElements()) {
+				if (el.getName().equals(element.getName())) {
+					el.loadDataFrom(element);
+					break;
+				}
+			}
+		}
+		target.markDirty();
+	}
+
+	private static void replaceVariableElement(Workspace target, VariableElement element) {
+		for (VariableElement el : new ArrayList<>(target.getVariableElements()))
+			if (el.getName().equals(element.getName()))
+				target.removeVariableElement(el);
+		target.addVariableElement(element);
+	}
+
+	private static void replaceSoundElement(Workspace target, SoundElement element) {
+		for (SoundElement el : new ArrayList<>(target.getSoundElements()))
+			if (el.getName().equals(element.getName()))
+				target.removeSoundElement(el);
+		target.addSoundElement(element);
+	}
+
 	private Workspace getVirtualWorkspace(Workspace original, String workspaceString) throws IOException {
 		return new Workspace(null) {{
 			Workspace retval = WorkspaceFileManager.gson.fromJson(workspaceString, Workspace.class);
@@ -564,8 +629,10 @@ public class MCreatorWorkspaceSyncHandler implements ICustomSyncHandler {
 	private void mergeNormalFile(Workspace workspace, FileSyncHandle fileSyncHandle, MergeHandle<?> mergeHandle) {
 		if (fileSyncHandle.getChangeTypeRelativeTo(mergeHandle.getResultSide()) == DiffEntry.ChangeType.ADD
 				|| fileSyncHandle.getChangeTypeRelativeTo(mergeHandle.getResultSide()) == DiffEntry.ChangeType.MODIFY) {
-			FileIO.writeBytesToFile(fileSyncHandle.getBytes(mergeHandle.getResultSide()),
-					fileSyncHandle.toFileInWorkspace(workspace, mergeHandle.getResultSide()));
+			byte[] bytes = fileSyncHandle.getBytes(mergeHandle.getResultSide());
+			if (bytes == null) // never overwrite a file with nothing
+				return;
+			FileIO.writeBytesToFile(bytes, fileSyncHandle.toFileInWorkspace(workspace, mergeHandle.getResultSide()));
 		} else if (fileSyncHandle.getChangeTypeRelativeTo(mergeHandle.getResultSide()) == DiffEntry.ChangeType.DELETE) {
 			File file = fileSyncHandle.toFileInWorkspace(workspace, mergeHandle.getResultSide());
 			if (file.isFile())
