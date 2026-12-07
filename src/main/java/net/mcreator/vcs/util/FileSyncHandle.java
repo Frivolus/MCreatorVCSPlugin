@@ -127,11 +127,11 @@ public class FileSyncHandle {
 
 	public DiffEntry.ChangeType getChangeTypeRelativeToRemote() {
 		if (baseBytes == null)
-			if (localBytes != null)
+			if (remoteBytes != null)
 				return DiffEntry.ChangeType.ADD;
 
 		if (baseBytes != null)
-			if (localBytes == null)
+			if (remoteBytes == null)
 				return DiffEntry.ChangeType.DELETE;
 
 		if (baseBytes != null)
