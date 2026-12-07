@@ -186,9 +186,9 @@ public class SyncLocalWithRemoteAction extends VCSAction {
 				LOG.error("Sync failed, restoring local work", ex);
 				restoreBackup(git, backupBranch, actionRegistry);
 				JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
-						"La synchronisation a echoue : " + ex.getMessage() + "\n\nTon travail local a ete restaure"
-								+ (backupBranch != null ? " (sauvegarde : branche " + backupBranch + ")" : "")
-								+ ".\nRien n'a ete envoye sur le depot distant.",
+						"Sync failed: " + ex.getMessage() + "\n\nYour local work has been restored"
+								+ (backupBranch != null ? " (backup: branch " + backupBranch + ")" : "")
+								+ ".\nNothing was pushed to the remote repository.",
 						L10N.t("dialog.vcs.sync_with_remote_workspace.general_fail.title"), JOptionPane.ERROR_MESSAGE);
 			}
 
@@ -206,7 +206,7 @@ public class SyncLocalWithRemoteAction extends VCSAction {
 								if (update.getStatus() != RemoteRefUpdate.Status.OK
 										&& update.getStatus() != RemoteRefUpdate.Status.UP_TO_DATE)
 									throw new IllegalStateException(
-											"Push refuse (" + update.getStatus() + "), relance la synchronisation");
+											"Push rejected (" + update.getStatus() + "), please sync again");
 						return results;
 					});
 
