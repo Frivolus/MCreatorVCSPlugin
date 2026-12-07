@@ -35,6 +35,7 @@ import net.mcreator.workspace.settings.WorkspaceSettingsChange;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.ResetCommand;
 import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.revwalk.RevCommit;
@@ -66,6 +67,8 @@ public class SyncRemoteToLocalAction extends VCSAction {
 
 			ICustomSyncHandler mergeHandler = new MCreatorWorkspaceSyncHandler(actionRegistry.getMCreator());
 			RevCommit stash = null;
+			ObjectId preSyncHead = null;
+			boolean stashHandled = false;
 
 			try {
 				// first we fetch remote changes
@@ -82,9 +85,10 @@ public class SyncRemoteToLocalAction extends VCSAction {
 					return;
 				}
 
-				// stash local changes
-				git.rm().addFilepattern(".").call();
+				// stash local changes (the stash commit is also kept in refs/stash, so it is never lost)
+				preSyncHead = git.getRepository().resolve(Constants.HEAD);
 				git.add().addFilepattern(".").call();
+				git.add().addFilepattern(".").setUpdate(true).call();
 				stash = git.stashCreate().setIncludeUntracked(true).call();
 
 				ObjectId presyncPointer = stash;
@@ -105,12 +109,14 @@ public class SyncRemoteToLocalAction extends VCSAction {
 
 					// pull changes from remote before unstashing
 					DialogProgressMonitor.runTask(monitor, "SyncRemoteToLocal",
-							() -> git.pull().setRemote("origin").setCredentialsProvider(credentialsProvider)
+							() -> git.pull().setRemote("origin").setRebase(false).setCredentialsProvider(credentialsProvider)
 									.setProgressMonitor(monitor).call());
 
-					// unstash local changes
-					if (stash != null)
-						git.stashApply().setStashRef(stash.getName()).call();
+					// unstash local changes - must succeed, otherwise we roll back to the pre-sync state
+					if (stash != null) {
+						stashHandled = true; // restoration (or its fallback) is fully handled inside
+						applyStashOrRestore(git, stash, preSyncHead);
+					}
 
 					// possible refactor after sync start
 					TerribleWorkspaceHacks.reloadFromFS(actionRegistry.getMCreator().getWorkspace());
@@ -138,8 +144,10 @@ public class SyncRemoteToLocalAction extends VCSAction {
 					actionRegistry.getMCreator().getWorkspacePanel().reloadWorkspaceTab();
 				} else {
 					// unstash the stash as we will not be using it
-					if (stash != null)
-						git.stashApply().setStashRef(stash.getName()).call();
+					if (stash != null) {
+						stashHandled = true; // restoration (or its fallback) is fully handled inside
+						applyStashOrRestore(git, stash, preSyncHead);
+					}
 
 					JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
 							L10N.t("dialog.vcs.error.local_changes_not_synced.message"),
@@ -148,23 +156,47 @@ public class SyncRemoteToLocalAction extends VCSAction {
 							L10N.t("statusbar.vcs.pull.local_changes_not_synced"));
 				}
 			} catch (Exception ex) {
-				// unstash the stash as we will not be using it
-				if (stash != null) {
+				// restore local changes - NEVER silently ignore a failure here
+				String restoreInfo = "";
+				if (stash != null && !stashHandled) {
 					try {
-						git.stashApply().setStashRef(stash.getName()).call();
-					} catch (Exception ignored) {
+						applyStashOrRestore(git, stash, preSyncHead);
+					} catch (Exception restoreEx) {
+						LOG.error("Could not re-apply local changes, they are kept in stash " + stash.getName(),
+								restoreEx);
+						restoreInfo = "\n\nTes modifications locales sont conservees dans le stash " + stash.getName()
+								+ " (git stash list).";
 					}
 				}
 
 				LOG.error("Sync from remote failed", ex);
 				JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
-						L10N.t("dialog.vcs.error.sync_failed.message", ex.getMessage()),
+						L10N.t("dialog.vcs.error.sync_failed.message", ex.getMessage()) + restoreInfo,
 						L10N.t("dialog.vcs.error.sync_failed.title"), JOptionPane.ERROR_MESSAGE);
 			}
 
 			actionRegistry.getMCreator().setCursor(Cursor.getDefaultCursor());
 		});
 		setIcon(UIRES.get("16px.vcs_pull"));
+	}
+
+
+	/**
+	 * Re-applies the stash. If that fails (e.g. conflicts with what was just pulled), the working tree is
+	 * put back on the pre-sync HEAD and the stash is applied there, where it always applies cleanly.
+	 */
+	private static void applyStashOrRestore(Git git, RevCommit stash, ObjectId preSyncHead) throws Exception {
+		try {
+			git.stashApply().setStashRef(stash.getName()).setRestoreUntracked(true).call();
+		} catch (Exception first) {
+			if (preSyncHead == null)
+				throw first;
+			git.reset().setMode(ResetCommand.ResetType.HARD).setRef(preSyncHead.getName()).call();
+			git.stashApply().setStashRef(stash.getName()).setRestoreUntracked(true).call();
+			throw new IllegalStateException(
+					"Les changements distants entrent en conflit avec ton travail local : ton travail a ete restaure. "
+							+ "Utilise 'Synchroniser avec le distant' pour fusionner proprement.", first);
+		}
 	}
 
 }
