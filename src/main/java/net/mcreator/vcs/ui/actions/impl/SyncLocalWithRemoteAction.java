@@ -36,6 +36,12 @@ import net.mcreator.workspace.settings.WorkspaceSettingsChange;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.api.CommitCommand;
+import org.eclipse.jgit.api.MergeCommand;
+import org.eclipse.jgit.api.ResetCommand;
+import org.eclipse.jgit.merge.MergeStrategy;
+import org.eclipse.jgit.revwalk.RevWalk;
+import org.eclipse.jgit.transport.PushResult;
+import org.eclipse.jgit.transport.RemoteRefUpdate;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.PushCommand;
 import org.eclipse.jgit.api.Status;
@@ -46,7 +52,9 @@ import org.eclipse.jgit.transport.CredentialsProvider;
 
 import javax.swing.*;
 import java.awt.*;
+import java.text.SimpleDateFormat;
 import java.util.Collections;
+import java.util.Date;
 
 public class SyncLocalWithRemoteAction extends VCSAction {
 
@@ -75,8 +83,8 @@ public class SyncLocalWithRemoteAction extends VCSAction {
 
 			Status status;
 			try {
-				git.rm().addFilepattern(".").call();
 				git.add().addFilepattern(".").call();
+				git.add().addFilepattern(".").setUpdate(true).call(); // stage deletions too
 				status = git.status().call();
 			} catch (GitAPIException ex) {
 				LOG.error("Failed to update untracked files and get repo status", ex);
@@ -84,118 +92,141 @@ public class SyncLocalWithRemoteAction extends VCSAction {
 				return;
 			}
 
-			// if we have changes, ask user to commit them before syncing
-			if (!status.getUncommittedChanges().isEmpty()) {
+			// 1) local changes MUST be committed before anything touches the working tree.
+			//    If the user cancels, we abort the whole sync (previously we still went on to push).
+			if (!status.getUncommittedChanges().isEmpty() || !status.getUntracked().isEmpty()) {
 				String commitMessage = VCSCommitDialog.getVCSCommitDialog(actionRegistry.getMCreator(), status);
-				if (commitMessage != null) {
+				if (commitMessage == null) {
+					actionRegistry.getMCreator().setCursor(Cursor.getDefaultCursor());
+					return;
+				}
+				try {
+					CommitCommand commitCommand = git.commit().setAll(true).setMessage(commitMessage);
 					try {
-						// first commit our changes
-						CommitCommand commitCommand = git.commit().setAll(true).setMessage(commitMessage);
-						try {
-							commitCommand = commitCommand.setCommitter(workspaceVCS.getInfo().getUsername(),
-									new PersonIdent(git.getRepository()).getEmailAddress());
-						} catch (Exception ignored) {
-						}
-						commitCommand.call();
-
-						// next we check if there are any commits on the remote
-						DialogProgressMonitor.runTask(monitor, "SyncLocalWithRemote-Fetch",
-								() -> git.fetch().setRemote("origin").setCredentialsProvider(credentialsProvider)
-										.setProgressMonitor(monitor).call());
-						if (git.getRepository().findRef(Constants.FETCH_HEAD) != null) {
-							ObjectId head = git.getRepository().resolve(Constants.HEAD);
-							ObjectId fetchHead = git.getRepository().findRef(Constants.FETCH_HEAD).getObjectId();
-
-							String mergeMessage = new MergeMessageFormatter().format(Collections.singletonList(
-											new ObjectIdRef.Unpeeled(Ref.Storage.LOOSE, fetchHead.getName(), fetchHead.copy())),
-									new ObjectIdRef.Unpeeled(Ref.Storage.LOOSE, head.getName(), head.copy()));
-
-							Workspace localWorkspace = actionRegistry.getMCreator().getWorkspace();
-							WorkspaceSettings preMergeSettings = GSONClone.deepClone(
-									localWorkspace.getWorkspaceSettings(), WorkspaceSettings.class);
-
-							// if custom merge handler was required
-							needsWorkspaceBuildAfter = DialogProgressMonitor.runTask(monitor,
-									"SyncLocalWithRemote-ResolveConflict",
-									() -> SyncTwoRefsWithMerge.sync(git, head, fetchHead, mergeHandler, () -> {
-										// fix in case if merge was not committed yet
-										if (git.getRepository().getRepositoryState()
-												== RepositoryState.MERGING_RESOLVED) {
-											git.rm().addFilepattern(".").call();
-											git.add().addFilepattern(".").call();
-											git.commit().setAll(true).setMessage(mergeMessage).call();
-										}
-
-										// we pull changes before custom merge handler tasks
-										git.pull().setRemote("origin").setCredentialsProvider(credentialsProvider)
-												.setProgressMonitor(monitor).call();
-									}, false).requiredCustomMergeHandler());
-
-							// possible refactor after sync start
-							TerribleWorkspaceHacks.reloadFromFS(actionRegistry.getMCreator().getWorkspace());
-							if (!localWorkspace.getWorkspaceSettings().getCurrentGenerator()
-									.equals(preMergeSettings.getCurrentGenerator())) {
-								LOG.debug("Switching local workspace generator to "
-										+ localWorkspace.getWorkspaceSettings().getCurrentGenerator());
-
-								WorkspaceGeneratorSetup.cleanupGeneratorForSwitchTo(localWorkspace,
-										Generator.GENERATOR_CACHE.get(
-												localWorkspace.getWorkspaceSettings().getCurrentGenerator()));
-								localWorkspace.switchGenerator(
-										localWorkspace.getWorkspaceSettings().getCurrentGenerator());
-								WorkspaceGeneratorSetupDialog.runSetup(actionRegistry.getMCreator(), false);
-							}
-							WorkspaceSettingsChange workspaceSettingsChange = new WorkspaceSettingsChange(
-									preMergeSettings, localWorkspace.getWorkspaceSettings());
-							if (workspaceSettingsChange.refactorNeeded())
-								WorkspaceSettingsAction.refactorWorkspace(actionRegistry.getMCreator(),
-										workspaceSettingsChange);
-							// possible refactor after sync end
-
-							// we might need to make another commit to commit the merge changes
-							try {
-								git.rm().addFilepattern(".").call();
-								git.add().addFilepattern(".").call();
-								git.commit().setAll(true).setAllowEmpty(false)
-										.setMessage("MCreator " + mergeMessage).call();
-							} catch (Exception ignored) {
-							}
-
-						}
-					} catch (Exception ex) {
-						JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
-								L10N.t("dialog.vcs.sync_with_remote_workspace.general_fail.message", ex.getMessage()),
-								L10N.t("dialog.vcs.sync_with_remote_workspace.general_fail.title"),
-								JOptionPane.ERROR_MESSAGE);
-						LOG.error("Failed to pull from remote!", ex);
+						commitCommand = commitCommand.setCommitter(workspaceVCS.getInfo().getUsername(),
+								new PersonIdent(git.getRepository()).getEmailAddress());
+					} catch (Exception ignored) {
 					}
-
+					commitCommand.call();
+				} catch (Exception ex) {
+					LOG.error("Failed to commit local changes, sync aborted", ex);
+					showError(actionRegistry, ex);
+					actionRegistry.getMCreator().setCursor(Cursor.getDefaultCursor());
+					return;
 				}
 			}
 
-			// push local changes to remote in all cases
+			ObjectId localHead;
+			String backupBranch = null;
+			boolean mergeOk = true;
 			try {
-				BranchTrackingStatus trackingStatus = BranchTrackingStatus.of(git.getRepository(),
-						git.getRepository().getFullBranch());
+				localHead = git.getRepository().resolve(Constants.HEAD);
 
-				DialogProgressMonitor.runTask(monitor, "SyncLocalWithRemote", () -> {
-					PushCommand pushCommand = git.push();
-					pushCommand.setCredentialsProvider(credentialsProvider);
-					pushCommand.setProgressMonitor(monitor);
-					pushCommand.setRemote("origin").add(git.getRepository().getBranch());
-					return pushCommand.call();
-				});
+				// 2) safety net: a local branch pointing at our work, so nothing can ever be lost
+				if (localHead != null) {
+					backupBranch = "vcs-backup/" + new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date());
+					git.branchCreate().setName(backupBranch).setStartPoint(localHead.getName()).call();
+				}
 
-				if (trackingStatus != null) {
-					actionRegistry.getMCreator().getStatusBar().setPersistentMessage(
-							L10N.t("statusbar.vcs.sync_with_remote_workspace.diff_message",
-									trackingStatus.getAheadCount(), trackingStatus.getBehindCount()));
+				// 3) fetch and use the remote-tracking ref of the CURRENT branch (FETCH_HEAD may be another branch)
+				DialogProgressMonitor.runTask(monitor, "SyncLocalWithRemote-Fetch",
+						() -> git.fetch().setRemote("origin").setCredentialsProvider(credentialsProvider)
+								.setProgressMonitor(monitor).call());
+				String branch = git.getRepository().getBranch();
+				Ref remoteRef = git.getRepository().findRef(Constants.R_REMOTES + "origin/" + branch);
+				ObjectId remoteHead = remoteRef != null ? remoteRef.getObjectId() : null;
+
+				if (localHead != null && remoteHead != null && !isAncestor(git, remoteHead, localHead)) {
+					String mergeMessage = new MergeMessageFormatter().format(Collections.singletonList(
+									new ObjectIdRef.Unpeeled(Ref.Storage.LOOSE, remoteRef.getName(), remoteHead.copy())),
+							new ObjectIdRef.Unpeeled(Ref.Storage.LOOSE, Constants.R_HEADS + branch, localHead.copy()));
+
+					Workspace localWorkspace = actionRegistry.getMCreator().getWorkspace();
+					WorkspaceSettings preMergeSettings = GSONClone.deepClone(localWorkspace.getWorkspaceSettings(),
+							WorkspaceSettings.class);
+
+					needsWorkspaceBuildAfter = DialogProgressMonitor.runTask(monitor,
+							"SyncLocalWithRemote-ResolveConflict",
+							() -> SyncTwoRefsWithMerge.sync(git, localHead, remoteHead, mergeHandler,
+									// merge exactly the ref we analysed, as a real merge (never rebase/reset)
+									() -> git.merge().include(remoteHead).setCommit(true)
+											.setFastForward(MergeCommand.FastForwardMode.FF)
+											.setStrategy(MergeStrategy.RECURSIVE).setMessage(mergeMessage).call(),
+									false).requiredCustomMergeHandler());
+
+					TerribleWorkspaceHacks.reloadFromFS(actionRegistry.getMCreator().getWorkspace());
+					if (!localWorkspace.getWorkspaceSettings().getCurrentGenerator()
+							.equals(preMergeSettings.getCurrentGenerator())) {
+						WorkspaceGeneratorSetup.cleanupGeneratorForSwitchTo(localWorkspace,
+								Generator.GENERATOR_CACHE.get(localWorkspace.getWorkspaceSettings().getCurrentGenerator()));
+						localWorkspace.switchGenerator(localWorkspace.getWorkspaceSettings().getCurrentGenerator());
+						WorkspaceGeneratorSetupDialog.runSetup(actionRegistry.getMCreator(), false);
+					}
+					WorkspaceSettingsChange workspaceSettingsChange = new WorkspaceSettingsChange(preMergeSettings,
+							localWorkspace.getWorkspaceSettings());
+					if (workspaceSettingsChange.refactorNeeded())
+						WorkspaceSettingsAction.refactorWorkspace(actionRegistry.getMCreator(), workspaceSettingsChange);
+
+					// commit the merge result (conflict resolution) - this also finalises a MERGING state
+					actionRegistry.getMCreator().getFileManager().saveWorkspaceDirectlyAndWait();
+					git.add().addFilepattern(".").call();
+					git.add().addFilepattern(".").setUpdate(true).call();
+					if (git.getRepository().getRepositoryState() == RepositoryState.MERGING
+							|| git.getRepository().getRepositoryState() == RepositoryState.MERGING_RESOLVED
+							|| !git.status().call().isClean())
+						git.commit().setAll(true).setMessage("MCreator " + mergeMessage).call();
+
+					// 4) invariant: our local commit and the remote commit must both be in the new history
+					ObjectId newHead = git.getRepository().resolve(Constants.HEAD);
+					if (!isAncestor(git, localHead, newHead) || !isAncestor(git, remoteHead, newHead))
+						throw new IllegalStateException("Merge result does not contain both local and remote work");
 				}
 			} catch (Exception ex) {
-				LOG.error("Failed to push to remote!", ex);
+				mergeOk = false;
+				LOG.error("Sync failed, restoring local work", ex);
+				restoreBackup(git, backupBranch, actionRegistry);
 				JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
-						L10N.t("dialog.vcs.sync_with_remote_workspace.push_fail.message", ex.getMessage()),
-						L10N.t("dialog.vcs.sync_with_remote_workspace.push_fail.title"), JOptionPane.ERROR_MESSAGE);
+						"La synchronisation a echoue : " + ex.getMessage() + "\n\nTon travail local a ete restaure"
+								+ (backupBranch != null ? " (sauvegarde : branche " + backupBranch + ")" : "")
+								+ ".\nRien n'a ete envoye sur le depot distant.",
+						L10N.t("dialog.vcs.sync_with_remote_workspace.general_fail.title"), JOptionPane.ERROR_MESSAGE);
+			}
+
+			// 5) push only if everything above succeeded
+			if (mergeOk) {
+				try {
+					DialogProgressMonitor.runTask(monitor, "SyncLocalWithRemote", () -> {
+						PushCommand pushCommand = git.push();
+						pushCommand.setCredentialsProvider(credentialsProvider);
+						pushCommand.setProgressMonitor(monitor);
+						pushCommand.setRemote("origin").add(git.getRepository().getBranch());
+						Iterable<PushResult> results = pushCommand.call();
+						for (PushResult result : results)
+							for (RemoteRefUpdate update : result.getRemoteUpdates())
+								if (update.getStatus() != RemoteRefUpdate.Status.OK
+										&& update.getStatus() != RemoteRefUpdate.Status.UP_TO_DATE)
+									throw new IllegalStateException(
+											"Push refuse (" + update.getStatus() + "), relance la synchronisation");
+						return results;
+					});
+
+					BranchTrackingStatus trackingStatus = BranchTrackingStatus.of(git.getRepository(),
+							git.getRepository().getFullBranch());
+					if (trackingStatus != null) {
+						actionRegistry.getMCreator().getStatusBar().setPersistentMessage(
+								L10N.t("statusbar.vcs.sync_with_remote_workspace.diff_message",
+										trackingStatus.getAheadCount(), trackingStatus.getBehindCount()));
+					}
+
+					// everything is safely in history and pushed: the backup branch is no longer needed
+					if (backupBranch != null)
+						git.branchDelete().setBranchNames(backupBranch).setForce(true).call();
+				} catch (Exception ex) {
+					LOG.error("Failed to push to remote!", ex);
+					JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
+							L10N.t("dialog.vcs.sync_with_remote_workspace.push_fail.message", ex.getMessage()),
+							L10N.t("dialog.vcs.sync_with_remote_workspace.push_fail.title"), JOptionPane.ERROR_MESSAGE);
+				}
 			}
 
 			actionRegistry.getMCreator().getWorkspacePanel().reloadWorkspaceTab();
@@ -205,6 +236,30 @@ public class SyncLocalWithRemoteAction extends VCSAction {
 				actionRegistry.buildWorkspace.doAction();
 		});
 		setIcon(UIRES.get("16px.vcs_push"));
+	}
+
+	private static boolean isAncestor(Git git, ObjectId ancestor, ObjectId of) throws java.io.IOException {
+		try (RevWalk walk = new RevWalk(git.getRepository())) {
+			return walk.isMergedInto(walk.parseCommit(ancestor), walk.parseCommit(of));
+		}
+	}
+
+	private static void restoreBackup(Git git, String backupBranch, ActionRegistry actionRegistry) {
+		if (backupBranch == null)
+			return;
+		try {
+			// leaves any half-done merge and puts the working tree back exactly on our committed work
+			git.reset().setMode(ResetCommand.ResetType.HARD).setRef(Constants.R_HEADS + backupBranch).call();
+			TerribleWorkspaceHacks.reloadFromFS(actionRegistry.getMCreator().getWorkspace());
+		} catch (Exception e) {
+			LOG.error("Failed to restore backup branch " + backupBranch, e);
+		}
+	}
+
+	private static void showError(ActionRegistry actionRegistry, Exception ex) {
+		JOptionPane.showMessageDialog(actionRegistry.getMCreator(),
+				L10N.t("dialog.vcs.sync_with_remote_workspace.general_fail.message", ex.getMessage()),
+				L10N.t("dialog.vcs.sync_with_remote_workspace.general_fail.title"), JOptionPane.ERROR_MESSAGE);
 	}
 
 }
