@@ -164,7 +164,7 @@ public class SyncRemoteToLocalAction extends VCSAction {
 					} catch (Exception restoreEx) {
 						LOG.error("Could not re-apply local changes, they are kept in stash " + stash.getName(),
 								restoreEx);
-						restoreInfo = "\n\nTes modifications locales sont conservees dans le stash " + stash.getName()
+						restoreInfo = "\n\nYour local changes are kept in stash " + stash.getName()
 								+ " (git stash list).";
 					}
 				}
@@ -194,8 +194,8 @@ public class SyncRemoteToLocalAction extends VCSAction {
 			git.reset().setMode(ResetCommand.ResetType.HARD).setRef(preSyncHead.getName()).call();
 			git.stashApply().setStashRef(stash.getName()).setRestoreUntracked(true).call();
 			throw new IllegalStateException(
-					"Les changements distants entrent en conflit avec ton travail local : ton travail a ete restaure. "
-							+ "Utilise 'Synchroniser avec le distant' pour fusionner proprement.", first);
+					"Remote changes conflict with your local work: your work has been restored. "
+							+ "Use 'Sync with remote' to merge them properly.", first);
 		}
 	}
 
