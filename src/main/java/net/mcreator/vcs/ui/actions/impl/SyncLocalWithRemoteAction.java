@@ -181,7 +181,7 @@ public class SyncLocalWithRemoteAction extends VCSAction {
 					if (!isAncestor(git, localHead, newHead) || !isAncestor(git, remoteHead, newHead))
 						throw new IllegalStateException("Merge result does not contain both local and remote work");
 				}
-			} catch (Exception ex) {
+			} catch (Throwable ex) {
 				mergeOk = false;
 				LOG.error("Sync failed, restoring local work", ex);
 				restoreBackup(git, backupBranch, actionRegistry);
